@@ -22,7 +22,7 @@ jobs:
       - name: Validate release package and publish verified assets
         shell: python
         run: |
-          import hashlib, io, json, os, pathlib, re, subprocess, zipfile
+          import base64, hashlib, io, json, os, pathlib, re, subprocess, zipfile
 
           def require(condition, reason):
               if not condition:
@@ -44,7 +44,11 @@ jobs:
           require(len(names) == 1, 'Upload one release at a time')
           name = names[0]
           require(re.fullmatch(r'Pulse-\d+\.\d+\.\d+-GitHub\.zip', name, re.ASCII), 'Invalid filename')
-          raw = gh('api', repo + '/contents/' + name + '?ref=' + sha, '-H', 'Accept: application/vnd.github.raw+json')
+          blob = next(f['sha'] for f in changes if f['filename'] == name)
+          obj = api('/git/blobs/' + blob)
+          require(obj['encoding'] == 'base64', 'Unexpected Git encoding')
+          raw = base64.b64decode(obj['content'])
+          require(len(raw) == obj['size'], 'Incomplete download')
           expected = ['Pulse.scriptable', 'Pulse.txt', 'Release-Notes.md']
           with zipfile.ZipFile(io.BytesIO(raw)) as z:
               members = [i for i in z.infolist() if not i.filename.startswith('__MACOSX/')]
