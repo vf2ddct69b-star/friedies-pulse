@@ -1,0 +1,86 @@
+name: Publish Pulse
+on:
+  push:
+    branches: [main]
+    paths: ['Pulse-*-GitHub.zip']
+permissions:
+  contents: write
+concurrency:
+  group: pulse-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'vf2ddct69b-star/friedies-pulse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BEFORE: ${{ github.event.before }}
+    steps:
+      - name: Validate release package and publish verified assets
+        shell: python
+        run: |
+          import hashlib, io, json, os, pathlib, re, subprocess, zipfile
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args])
+
+          repo = 'repos/' + os.environ['GH_REPO']
+          sha = os.environ['GITHUB_SHA']
+          def api(path, *args):
+              return json.loads(gh('api', repo + path, *args))
+
+          changes = api('/compare/' + os.environ['BEFORE'] + '...' + sha)['files']
+          names = [f['filename'] for f in changes if f['status'] != 'removed'
+                   and re.fullmatch(r'Pulse-[^/]+-GitHub\.zip', f['filename'])]
+          if not names:
+              raise SystemExit(0)
+          require(len(names) == 1, 'Upload one release at a time')
+          name = names[0]
+          require(re.fullmatch(r'Pulse-\d+\.\d+\.\d+-GitHub\.zip', name, re.ASCII), 'Invalid filename')
+          raw = gh('api', repo + '/contents/' + name + '?ref=' + sha, '-H', 'Accept: application/vnd.github.raw+json')
+          expected = ['Pulse.scriptable', 'Pulse.txt', 'Release-Notes.md']
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              members = [i for i in z.infolist() if not i.filename.startswith('__MACOSX/')]
+              require(sorted(i.filename for i in members) == sorted(expected), 'Unexpected ZIP contents')
+              require(all(0 < i.file_size < 1500000 for i in members), 'Invalid file size')
+              files = {i.filename:z.read(i) for i in members}
+          package = json.loads(files['Pulse.scriptable'].decode())
+          body = files['Pulse.txt'].decode()
+          notes = files['Release-Notes.md'].decode().strip()
+          require(package['name'] == 'Pulse Widget by Friedies' and package['script'] == body, 'Mismatched sources')
+          require(body.startswith('// PULSE · Friedies') and body.strip().endswith('Script.complete();'), 'Incomplete script')
+          require(not re.search(r'bt_[A-Za-z0-9_-]{10,}', body + notes), 'Possible private token')
+          versions = re.findall(r'^const VERSION = "([0-9.]+)";$', body, re.M)
+          require(len(versions) == 1 and name == 'Pulse-' + versions[0] + '-GitHub.zip', 'Version mismatch')
+          tag = 'v' + versions[0]
+          def version(t):
+              require(re.fullmatch(r'v(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}', t), 'Invalid stable tag')
+              return tuple(map(int, t[1:].split('.')))
+          sections = re.split(r'^## (en|de|nb|es)[ \t]*$', notes, flags=re.M)
+          require(sections[1::2] == ['en','de','nb','es'] and all(s.strip() for s in sections[2::2]), 'Missing translations')
+          # Parse the Scriptable code as an async function, never execute it.
+          subprocess.run(['node','--check'], input=('async function pulse(){\n'+body+'\n}').encode(), check=True)
+          require(version(tag) > version(api('/releases/latest')['tag_name']), 'Version must increase')
+          require(not any(x['ref']=='refs/tags/'+tag for x in api('/git/matching-refs/tags/'+tag)), 'Tag exists')
+          assets = expected[:2]
+          for n in assets:
+              pathlib.Path(n).write_bytes(files[n])
+          draft = api('/releases', '-f','tag_name='+tag, '-f','target_commitish='+sha,
+                      '-f','name=Pulse Widget by Friedies '+tag, '-f','body='+notes, '-F','draft=true')
+          path = '/releases/' + str(draft['id'])
+          gh('release','upload',tag,*assets)
+          def verify(release):
+              actual = {a['name']:a['digest'] for a in release['assets'] if a['state']=='uploaded'}
+              require(actual == {n:'sha256:'+hashlib.sha256(files[n]).hexdigest() for n in assets}, 'Asset digest mismatch')
+          verify(api(path))
+          require(version(tag) > version(api('/releases/latest')['tag_name']), 'A newer release exists')
+          published = api(path,'-X','PATCH','-F','draft=false','-f','make_latest=true')
+          verify(published)
+          print(published['html_url'])
